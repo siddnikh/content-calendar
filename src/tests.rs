@@ -100,7 +100,7 @@ fn mcp_tools() {
         "project_id": 1, "title": "Ship it", "description": "Announce v1", "date": "2026-12-11", "platform": "bluesky"}}));
     assert_eq!(made["result"]["isError"], false);
     let post: Value = serde_json::from_str(made["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(post["platform"], "bluesky");
+    assert_eq!(post["platforms"], json!(["bluesky"]));
     assert_eq!(s.list_posts(&Default::default()).unwrap().len(), 1);
 
     let bad = rpc(&s, "tools/call", json!({"name": "create_post", "arguments": {"project_id": 1}}));
@@ -116,4 +116,77 @@ fn ids_are_not_reused() {
     let a = s.create_post(&body).unwrap();
     s.delete_post(a.id).unwrap();
     assert_ne!(s.create_post(&body).unwrap().id, a.id);
+}
+
+#[test]
+fn multiple_platforms() {
+    let s = Store::open_in_memory().unwrap();
+    let mk = |platforms: Value| {
+        call(&s, "POST", "/api/posts", json!({"project_id": 1, "title": "t", "description": "d", "date": "2026-12-01", "platforms": platforms}))
+    };
+    let (st, a) = mk(json!(["LinkedIn", "x", "linkedin"]));
+    assert_eq!(st, 201);
+    assert_eq!(a["platforms"], json!(["linkedin", "x"]), "lower-cased, deduped, order kept");
+    let (_, b) = mk(json!(["bluesky"]));
+    let (st, _) = mk(json!([]));
+    assert_eq!(st, 400, "at least one platform");
+    let (st, _) = mk(json!(["x", "myspace"]));
+    assert_eq!(st, 400);
+
+    let ids = |url: &str| -> Vec<i64> {
+        let (_, v) = call(&s, "GET", url, json!(null));
+        v.as_array().unwrap().iter().map(|p| p["id"].as_i64().unwrap()).collect()
+    };
+    let (a, b) = (a["id"].as_i64().unwrap(), b["id"].as_i64().unwrap());
+    assert_eq!(ids("/api/posts?platform=x"), [a]);
+    assert_eq!(ids("/api/posts?platform=x,bluesky"), [a, b], "any selected platform matches, no duplicates");
+    assert_eq!(ids("/api/posts?platforms=linkedin"), [a]);
+
+    let (_, up) = call(&s, "PATCH", &format!("/api/posts/{a}"), json!({"title": "renamed"}));
+    assert_eq!(up["platforms"], json!(["linkedin", "x"]), "untouched when not sent");
+    let (_, up) = call(&s, "PATCH", &format!("/api/posts/{a}"), json!({"platform": "threads"}));
+    assert_eq!(up["platforms"], json!(["threads"]), "legacy platform replaces the set");
+    let (_, up) = call(&s, "PATCH", &format!("/api/posts/{a}"), json!({"platforms": ["youtube", "tiktok"]}));
+    assert_eq!(up["platforms"], json!(["youtube", "tiktok"]));
+}
+
+#[test]
+fn migrates_single_platform_database() {
+    let path = std::env::temp_dir().join(format!("cc-migrate-{}.db", std::process::id()));
+    let path = path.to_str().unwrap();
+    let _ = std::fs::remove_file(path);
+    {
+        let c = rusqlite::Connection::open(path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE project (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')));
+             CREATE TABLE category (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE, name TEXT NOT NULL, color TEXT NOT NULL);
+             CREATE TABLE post (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+                title TEXT NOT NULL, description TEXT NOT NULL, date TEXT NOT NULL, time TEXT,
+                platform TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft',
+                category_id INTEGER REFERENCES category(id) ON DELETE SET NULL,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')));
+             CREATE INDEX post_project_date ON post(project_id, date);
+             INSERT INTO project (name) VALUES ('Old');
+             INSERT INTO category (project_id, name, color) VALUES (1, 'Launch', '#4f8cff');
+             INSERT INTO post (project_id, title, description, date, platform, category_id)
+                VALUES (1, 'a', 'd', '2026-01-01', 'linkedin', 1), (1, 'b', 'd', '2026-01-02', 'x', NULL);",
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        let s = Store::open(path).unwrap();
+        let posts = s.list_posts(&Default::default()).unwrap();
+        let got: Vec<(&str, Vec<String>, Option<i64>)> =
+            posts.iter().map(|p| (p.title.as_str(), p.platforms.clone(), p.category_id)).collect();
+        assert_eq!(got, [("a", vec!["linkedin".into()], Some(1)), ("b", vec!["x".into()], None)]);
+        assert_eq!(s.list_projects().unwrap().len(), 1, "no Example seed on an existing database");
+    }
+    let c = rusqlite::Connection::open(path).unwrap();
+    let cols: i64 = c.query_row("SELECT count(*) FROM pragma_table_info('post') WHERE name = 'platform'", [], |r| r.get(0)).unwrap();
+    assert_eq!(cols, 0);
+    std::fs::remove_file(path).unwrap();
 }

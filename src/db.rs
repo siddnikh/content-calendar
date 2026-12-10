@@ -28,13 +28,19 @@ CREATE TABLE IF NOT EXISTS post (
     description TEXT NOT NULL,
     date TEXT NOT NULL,
     time TEXT,
-    platform TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'draft',
     category_id INTEGER REFERENCES category(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
 );
 CREATE INDEX IF NOT EXISTS post_project_date ON post(project_id, date);
+CREATE TABLE IF NOT EXISTS post_platform (
+    post_id INTEGER NOT NULL REFERENCES post(id) ON DELETE CASCADE,
+    platform TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    PRIMARY KEY (post_id, platform)
+);
+CREATE INDEX IF NOT EXISTS post_platform_platform ON post_platform(platform);
 ";
 
 #[derive(Debug)]
@@ -88,7 +94,7 @@ pub struct Post {
     pub description: String,
     pub date: String,
     pub time: Option<String>,
-    pub platform: String,
+    pub platforms: Vec<String>,
     pub status: String,
     pub category_id: Option<i64>,
     pub created_at: String,
@@ -103,7 +109,10 @@ struct PostFields {
     date: String,
     #[serde(default)]
     time: Option<String>,
-    platform: String,
+    #[serde(default)]
+    platforms: Option<Value>,
+    #[serde(default)]
+    platform: Option<Value>,
     #[serde(default = "default_status")]
     status: String,
     #[serde(default)]
@@ -150,6 +159,7 @@ impl Store {
         let fresh: bool = conn
             .query_row("SELECT count(*) = 0 FROM sqlite_master WHERE name = 'project'", [], |r| r.get(0))?;
         conn.execute_batch(SCHEMA)?;
+        migrate_single_platform(&conn)?;
         if fresh {
             conn.execute("INSERT INTO project (name) VALUES ('Example')", [])?;
         }
@@ -243,7 +253,7 @@ impl Store {
     // ---- posts
 
     pub fn list_posts(&self, f: &PostFilter) -> Result<Vec<Post>> {
-        let mut sql = String::from("SELECT * FROM post WHERE 1=1");
+        let mut sql = format!("{POST_SELECT} WHERE 1=1");
         let mut args: Vec<SqlValue> = Vec::new();
         let mut push = |clause: &str, v: SqlValue| {
             args.push(v);
@@ -269,24 +279,25 @@ impl Store {
         if let Some(c) = f.category_id {
             push(" AND category_id = ?", c.into());
         }
-        let mut in_list = |col: &str, vals: &[String], allowed: &[&str]| -> Result<()> {
+        let mut in_list = |col: &str, vals: &[String], allowed: &[&str], wrap: &str| -> Result<()> {
             if vals.is_empty() {
                 return Ok(());
             }
             let mut marks = Vec::new();
             for v in vals {
-                one_of(v, allowed, col)?;
-                args.push(v.clone().into());
+                let v = v.to_lowercase();
+                one_of(&v, allowed, col)?;
+                args.push(v.into());
                 marks.push(format!("?{}", args.len()));
             }
-            sql.push_str(&format!(" AND {col} IN ({})", marks.join(",")));
+            sql.push_str(&wrap.replace("{}", &marks.join(",")));
             Ok(())
         };
         if let Some(p) = &f.platform {
-            in_list("platform", p, PLATFORMS)?;
+            in_list("platform", p, PLATFORMS, " AND id IN (SELECT post_id FROM post_platform WHERE platform IN ({}))")?;
         }
         if let Some(s) = &f.status {
-            in_list("status", s, STATUSES)?;
+            in_list("status", s, STATUSES, " AND status IN ({})")?;
         }
         sql.push_str(" ORDER BY date, time IS NULL, time, id");
         let mut st = self.conn.prepare(&sql)?;
@@ -296,20 +307,24 @@ impl Store {
 
     pub fn get_post(&self, id: i64) -> Result<Post> {
         self.conn
-            .query_row("SELECT * FROM post WHERE id = ?1", [id], post_row)
+            .query_row(&format!("{POST_SELECT} WHERE id = ?1"), [id], post_row)
             .optional()?
             .ok_or_else(|| Error::NotFound(format!("post {id} not found")))
     }
 
     pub fn create_post(&self, input: &Value) -> Result<Post> {
         let p: PostFields = serde_json::from_value(input.clone()).map_err(|e| bad(e.to_string()))?;
-        let p = self.validate(p)?;
-        self.conn.execute(
-            "INSERT INTO post (project_id, title, description, date, time, platform, status, category_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![p.project_id, p.title, p.description, p.date, p.time, p.platform, p.status, p.category_id],
+        let (p, platforms) = self.validate(p)?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO post (project_id, title, description, date, time, status, category_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![p.project_id, p.title, p.description, p.date, p.time, p.status, p.category_id],
         )?;
-        self.get_post(self.conn.last_insert_rowid())
+        let id = tx.last_insert_rowid();
+        set_platforms(&tx, id, &platforms)?;
+        tx.commit()?;
+        self.get_post(id)
     }
 
     /// Partial update: keys absent from `patch` keep their value; `null` clears optional fields.
@@ -319,19 +334,26 @@ impl Store {
             Ok(Value::Object(m)) => m,
             _ => unreachable!(),
         };
-        for key in ["project_id", "title", "description", "date", "time", "platform", "status", "category_id"] {
+        // A legacy single `platform` in the patch replaces the whole set, like `platforms` does.
+        if patch.contains_key("platforms") || patch.contains_key("platform") {
+            merged.remove("platforms");
+        }
+        for key in ["project_id", "title", "description", "date", "time", "platforms", "platform", "status", "category_id"] {
             if let Some(v) = patch.get(key) {
                 merged.insert(key.into(), v.clone());
             }
         }
         let p: PostFields = serde_json::from_value(Value::Object(merged)).map_err(|e| bad(e.to_string()))?;
-        let p = self.validate(p)?;
-        self.conn.execute(
+        let (p, platforms) = self.validate(p)?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "UPDATE post SET project_id = ?1, title = ?2, description = ?3, date = ?4, time = ?5,
-             platform = ?6, status = ?7, category_id = ?8,
-             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ?9",
-            params![p.project_id, p.title, p.description, p.date, p.time, p.platform, p.status, p.category_id, id],
+             status = ?6, category_id = ?7,
+             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ?8",
+            params![p.project_id, p.title, p.description, p.date, p.time, p.status, p.category_id, id],
         )?;
+        set_platforms(&tx, id, &platforms)?;
+        tx.commit()?;
         self.get_post(id)
     }
 
@@ -341,7 +363,7 @@ impl Store {
         Ok(())
     }
 
-    fn validate(&self, mut p: PostFields) -> Result<PostFields> {
+    fn validate(&self, mut p: PostFields) -> Result<(PostFields, Vec<String>)> {
         self.get_project(p.project_id)?;
         p.title = non_empty(&p.title, "title")?;
         if p.description.trim().is_empty() {
@@ -353,16 +375,77 @@ impl Store {
             Some(t) if is_time(t) => Some(t.to_string()),
             Some(_) => return Err(bad("time must be HH:MM (24h)")),
         };
-        p.platform = p.platform.to_lowercase();
-        one_of(&p.platform, PLATFORMS, "platform")?;
+        let platforms = platform_set(p.platforms.take().or(p.platform.take()))?;
         one_of(&p.status, STATUSES, "status")?;
         if let Some(cid) = p.category_id {
             if self.get_category(cid)?.project_id != p.project_id {
                 return Err(bad("category belongs to a different project"));
             }
         }
-        Ok(p)
+        Ok((p, platforms))
     }
+}
+
+const POST_SELECT: &str = "SELECT post.*, (SELECT group_concat(platform, ',' ORDER BY position)
+    FROM post_platform WHERE post_id = post.id) AS platforms FROM post";
+
+/// Databases from before multi-platform posts kept one `platform` column on `post`; move it into
+/// `post_platform` and drop the column. Safe to run on every start.
+fn migrate_single_platform(conn: &Connection) -> Result<()> {
+    let has_col: bool = conn.query_row(
+        "SELECT count(*) > 0 FROM pragma_table_info('post') WHERE name = 'platform'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_col {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO post_platform (post_id, platform, position) SELECT id, lower(platform), 0 FROM post;
+         ALTER TABLE post DROP COLUMN platform;",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Accepts an array or a comma-separated string; dedupes, keeps order, requires at least one.
+fn platform_set(v: Option<Value>) -> Result<Vec<String>> {
+    let raw: Vec<String> = match v {
+        Some(Value::Array(a)) => a
+            .into_iter()
+            .map(|x| x.as_str().map(String::from).ok_or_else(|| bad("platforms must be strings")))
+            .collect::<Result<_>>()?,
+        Some(Value::String(s)) => s.split(',').map(String::from).collect(),
+        None | Some(Value::Null) => Vec::new(),
+        Some(_) => return Err(bad("platforms must be an array of strings")),
+    };
+    let mut out: Vec<String> = Vec::new();
+    for p in raw {
+        let p = p.trim().to_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        one_of(&p, PLATFORMS, "platform")?;
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    if out.is_empty() {
+        return Err(bad("platforms is required: at least one platform"));
+    }
+    Ok(out)
+}
+
+fn set_platforms(conn: &Connection, post_id: i64, platforms: &[String]) -> Result<()> {
+    conn.execute("DELETE FROM post_platform WHERE post_id = ?1", [post_id])?;
+    for (i, p) in platforms.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO post_platform (post_id, platform, position) VALUES (?1, ?2, ?3)",
+            params![post_id, p, i as i64],
+        )?;
+    }
+    Ok(())
 }
 
 pub fn platforms_json() -> Value {
@@ -385,7 +468,10 @@ fn post_row(r: &Row) -> rusqlite::Result<Post> {
         description: r.get("description")?,
         date: r.get("date")?,
         time: r.get("time")?,
-        platform: r.get("platform")?,
+        platforms: r
+            .get::<_, Option<String>>("platforms")?
+            .map(|s| s.split(',').map(String::from).collect())
+            .unwrap_or_default(),
         status: r.get("status")?,
         category_id: r.get("category_id")?,
         created_at: r.get("created_at")?,

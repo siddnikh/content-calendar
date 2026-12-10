@@ -52,6 +52,14 @@ function logo(platform) {
   return span;
 }
 
+function logos(platforms) {
+  const wrap = el("span", { className: "logos" });
+  wrap.append(...platforms.map(logo));
+  return wrap;
+}
+
+const platformLabels = (platforms) => platforms.map((p) => window.ICONS[p]?.label ?? p).join(", ");
+
 function el(tag, props = {}, ...children) {
   const e = Object.assign(document.createElement(tag), props);
   for (const c of children) if (c != null) e.append(c);
@@ -123,8 +131,8 @@ function renderProjects() {
 function card(post) {
   const cat = state.categories.find((c) => c.id === post.category_id);
   const b = el("button", { type: "button", className: `card ${post.status}`, draggable: !mobile.matches });
-  b.title = `${post.title} · ${window.ICONS[post.platform]?.label ?? post.platform} · ${post.status}${cat ? " · " + cat.name : ""}`;
-  b.append(logo(post.platform), el("span", { className: "t", textContent: post.title }));
+  b.title = `${post.title} · ${platformLabels(post.platforms)} · ${post.status}${cat ? " · " + cat.name : ""}`;
+  b.append(logos(post.platforms), el("span", { className: "t", textContent: post.title }));
   if (post.time) b.append(el("span", { className: "tm", textContent: post.time }));
   if (post.status === "posted") {
     const check = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -347,12 +355,21 @@ const form = $("#post-form");
 
 $("#platform-pick").append(
   ...PLATFORMS.map((p) => {
-    const r = el("input", { type: "radio", name: "platform", value: p });
+    const r = el("input", { type: "checkbox", name: "platforms", value: p });
     const label = el("label", { title: window.ICONS[p].label }, r, el("span", {}, logo(p)));
     label.setAttribute("aria-label", window.ICONS[p].label);
     return label;
   }),
 );
+
+function lastPlatforms() {
+  try {
+    const v = JSON.parse(localStorage.getItem("cc.lastPlatforms"));
+    if (Array.isArray(v) && v.length && v.every((p) => PLATFORMS.includes(p))) return v;
+  } catch {}
+  const legacy = localStorage.getItem("cc.lastPlatform");
+  return [PLATFORMS.includes(legacy) ? legacy : "linkedin"];
+}
 
 async function fillCategorySelect(projectId, selected) {
   const cats = projectId === state.projectId ? state.categories : await api("GET", `/api/categories?project_id=${projectId}`);
@@ -368,12 +385,12 @@ async function openPost(post, date) {
   $("#post-error").hidden = true;
   $("#post-dlg-title").textContent = post ? "Edit post" : "New post";
   $("#post-delete").hidden = !post;
-  const p = post ?? { title: "", description: "", date, time: null, platform: localStorage.getItem("cc.lastPlatform") || "linkedin", status: "draft", category_id: null, project_id: state.projectId };
+  const p = post ?? { title: "", description: "", date, time: null, platforms: lastPlatforms(), status: "draft", category_id: null, project_id: state.projectId };
   form.title.value = p.title;
   form.description.value = p.description;
   form.date.value = p.date;
   form.time.value = p.time ?? "";
-  form.querySelector(`input[name=platform][value="${p.platform}"]`).checked = true;
+  for (const cb of form.querySelectorAll("input[name=platforms]")) cb.checked = p.platforms.includes(cb.value);
   form.querySelector(`input[name=status][value="${p.status}"]`).checked = true;
   form.project_id.replaceChildren(...state.projects.map((x) => el("option", { value: x.id, textContent: x.name, selected: x.id === p.project_id })));
   await fillCategorySelect(p.project_id, p.category_id);
@@ -391,12 +408,12 @@ form.addEventListener("submit", async (e) => {
     description: form.description.value,
     date: form.date.value,
     time: form.time.value || null,
-    platform: form.platform.value,
+    platforms: [...form.querySelectorAll("input[name=platforms]:checked")].map((cb) => cb.value),
     status: form.status.value,
     category_id: form.category_id.value ? Number(form.category_id.value) : null,
     project_id: Number(form.project_id.value),
   };
-  const missing = !body.title ? "Add a title." : !body.description.trim() ? "Add a description." : !body.date ? "Pick a date." : null;
+  const missing = !body.title ? "Add a title." : !body.description.trim() ? "Add a description." : !body.date ? "Pick a date." : !body.platforms.length ? "Pick at least one platform." : null;
   if (missing) {
     err.textContent = missing;
     err.hidden = false;
@@ -408,7 +425,7 @@ form.addEventListener("submit", async (e) => {
   try {
     if (state.editing) await api("PATCH", `/api/posts/${state.editing.id}`, body);
     else await api("POST", "/api/posts", body);
-    localStorage.setItem("cc.lastPlatform", body.platform);
+    localStorage.setItem("cc.lastPlatforms", JSON.stringify(body.platforms));
     $("#post-dlg").close();
     toast(state.editing ? "Saved" : "Post added");
     await loadPosts();

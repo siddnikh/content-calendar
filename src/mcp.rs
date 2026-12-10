@@ -95,7 +95,9 @@ fn call(store: &Store, name: &str, args: &Value) -> Result<Value, Error> {
 }
 
 fn tools() -> Value {
-    let platform = json!({ "type": "string", "enum": PLATFORMS, "description": "Where the post is published." });
+    let platforms = json!({ "type": "array", "items": { "type": "string", "enum": PLATFORMS }, "minItems": 1, "uniqueItems": true,
+        "description": "Every platform the post goes out on, e.g. [\"linkedin\", \"x\"]. Replaces the whole set on update." });
+    let platform = json!({ "type": "string", "enum": PLATFORMS, "description": "Deprecated single-platform form; same as platforms: [value]." });
     let status = json!({ "type": "string", "enum": STATUSES,
         "description": "draft = idea/being written, scheduled = ready and booked for its date, posted = already published." });
     let date = json!({ "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "description": "Calendar day, YYYY-MM-DD." });
@@ -127,7 +129,7 @@ fn tools() -> Value {
                 "month": { "type": "string", "pattern": "^\\d{4}-\\d{2}$", "description": "Calendar month, YYYY-MM." },
                 "from": { "type": "string", "description": "Inclusive start date, YYYY-MM-DD." },
                 "to": { "type": "string", "description": "Inclusive end date, YYYY-MM-DD." },
-                "platform": str_or_list("One platform or several (array or comma-separated string).", json!({ "type": "string", "enum": PLATFORMS })),
+                "platform": str_or_list("One platform or several (array or comma-separated string). A post matches if any of its platforms is listed.", json!({ "type": "string", "enum": PLATFORMS })),
                 "status": str_or_list("One status or several (array or comma-separated string).", json!({ "type": "string", "enum": STATUSES })),
                 "category_id": { "type": "integer", "description": "Only posts in this category." }
             }, "additionalProperties": false },
@@ -140,8 +142,8 @@ fn tools() -> Value {
                 "project_id": { "type": "integer", "description": "Project id from list_projects." },
                 "title": { "type": "string", "description": "Short title shown on the calendar card." },
                 "description": { "type": "string", "description": "Post body, draft copy or notes. Multi-line text. Required." },
-                "date": date, "time": time, "platform": platform, "status": status, "category_id": category
-            }, "required": ["project_id", "title", "description", "date", "platform"], "additionalProperties": false }
+                "date": date, "time": time, "platforms": platforms, "platform": platform, "status": status, "category_id": category
+            }, "required": ["project_id", "title", "description", "date", "platforms"], "additionalProperties": false }
         },
         {
             "name": "update_post",
@@ -151,7 +153,7 @@ fn tools() -> Value {
                 "project_id": { "type": "integer", "description": "Move the post to another project (clear category_id if it belongs to the old one)." },
                 "title": { "type": "string" },
                 "description": { "type": "string", "description": "Post body or notes. Cannot be empty." },
-                "date": date, "time": time, "platform": platform, "status": status, "category_id": category
+                "date": date, "time": time, "platforms": platforms, "platform": platform, "status": status, "category_id": category
             }, "required": ["id"], "additionalProperties": false }
         },
         {

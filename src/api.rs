@@ -112,7 +112,7 @@ pub fn filter_from_json(v: &Value) -> Result<PostFilter, Error> {
         month: str_field(v, "month").map(String::from),
         from: str_field(v, "from").map(String::from),
         to: str_field(v, "to").map(String::from),
-        platform: str_list(v.get("platform")),
+        platform: str_list(v.get("platforms").or(v.get("platform"))),
         status: str_list(v.get("status")),
         category_id: opt_id(v, "category_id")?,
     })
