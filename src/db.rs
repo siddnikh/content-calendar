@@ -194,8 +194,8 @@ impl Store {
     }
 
     fn init(conn: Connection) -> Result<Self> {
-        // Rollback journal (not WAL) so every commit lands in calendar.db itself and the
-        // file git sees is always complete; no -wal/-shm sidecars to forget.
+        // Rollback journal (not WAL) so every commit lands in calendar.db itself and a plain
+        // file copy is always a complete backup; no -wal/-shm sidecars to forget.
         conn.pragma_update(None, "journal_mode", "DELETE")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let fresh: bool = conn
