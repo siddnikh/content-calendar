@@ -1,0 +1,6 @@
+/target
+# The database runs in rollback-journal mode, so these should never appear; ignored as a safety net.
+data/*.db-wal
+data/*.db-shm
+data/*.db-journal
+.DS_Store
