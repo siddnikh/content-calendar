@@ -1,5 +1,6 @@
 use crate::api::{self, filter_from_json, App, Response};
 use crate::db::{Error, PLATFORMS, STATUSES};
+use crate::ics;
 use serde_json::{json, Value};
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26"];
@@ -126,6 +127,38 @@ fn call(app: &App, name: &str, args: &Value) -> Result<Value, Error> {
         "check_post" => {
             let min = args.get("min_frameworks").and_then(Value::as_u64).map(|m| m as usize);
             api::check_post(app, id_arg(args, "post_id")?, min)?
+        }
+        "export_calendar" => {
+            let posts = match args.get("post_ids").and_then(Value::as_array) {
+                Some(ids) => ids
+                    .iter()
+                    .map(|v| v.as_i64().ok_or_else(|| Error::BadRequest("post_ids must be integers".into())))
+                    .map(|id| id.and_then(|id| store.get_post(id)))
+                    .collect::<Result<Vec<_>, _>>()?,
+                None => store.list_posts(&filter_from_json(args)?)?,
+            };
+            let alarms = match args.get("alarms") {
+                None | Some(Value::Null) => ics::DEFAULT_ALARMS.to_vec(),
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .map(|v| v.as_u64().filter(|m| *m <= 10080).map(|m| m as u32))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| Error::BadRequest("alarms must be minutes from 0 to 10080".into()))?,
+                Some(_) => return Err(Error::BadRequest("alarms must be an array of minutes".into())),
+            };
+            let events: Vec<Value> = posts.iter().map(|p| json!({
+                "post_id": p.id,
+                "uid": format!("post-{}@content-calendar", p.id),
+                "summary": ics::summary(p),
+                "date": p.date,
+                "time": p.time,
+                "all_day": p.time.is_none(),
+                "duration_minutes": if p.time.is_some() { 15 } else { 1440 },
+                "description": p.description,
+                "status": p.status,
+                "reminders_minutes_before": alarms,
+            })).collect();
+            json!({ "events": events, "ics": ics::calendar(&posts, &alarms) })
         }
         _ => return Err(Error::NotFound(format!("unknown tool: {name}"))),
     })
@@ -269,6 +302,18 @@ fn tools() -> Value {
                 "id": { "type": "integer", "description": "Annotation id." }
             }, "required": ["id"], "additionalProperties": false },
             "annotations": { "destructiveHint": true }
+        },
+        {
+            "name": "export_calendar",
+            "description": "Calendar events for posts, so you can put reminders in the user's own calendar (Google, Apple, Outlook) with whatever calendar tools you have. Returns events (summary, date, local time, description, reminder offsets, and a stable uid per post to find and update an event you created earlier) plus the same events as an iCalendar file in ics. Pass post_ids, or the same filters as list_posts. Times are the post's local wall-clock time.",
+            "inputSchema": { "type": "object", "properties": {
+                "post_ids": { "type": "array", "items": { "type": "integer" }, "description": "Specific posts. Omit to use the filters." },
+                "project_id": { "type": "integer" },
+                "from": date.clone(), "to": date.clone(),
+                "status": str_or_list("Statuses to include, e.g. [\"draft\", \"scheduled\"].", json!({ "type": "string", "enum": STATUSES })),
+                "alarms": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 10080 }, "description": "Reminders, in minutes before the post. Default [60, 0]." }
+            }, "additionalProperties": false },
+            "annotations": { "readOnlyHint": true }
         },
         {
             "name": "check_post",

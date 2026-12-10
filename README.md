@@ -16,6 +16,7 @@ A local content calendar in a single Rust binary. Plan posts across projects and
 - Draft, scheduled and posted states, and colour-coded categories
 - Tag parts of a post with writing frameworks and preview them on a feed-style card
 - An MCP server and REST API, so Claude Code, Codex and Cursor can manage the calendar
+- Reminders in your own calendar: agents add each post to Google, Apple or Outlook, or subscribe to `/calendar.ics`
 - Everything stays on your machine in one SQLite file
 
 <p align="center"><img src="docs/screenshots/new-post.png" alt="Post editor" width="440"></p>
