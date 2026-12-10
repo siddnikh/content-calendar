@@ -1,6 +1,6 @@
 use crate::db::{platforms_json, AnnotationSpec, Error, PostFilter, Store};
 use crate::guides::{Framework, Guides, BANNED_WORDS_FILE, FRAMEWORKS_FILE, PALETTE};
-use crate::{mcp, text};
+use crate::{ics, mcp, text};
 use serde_json::{json, Value};
 
 pub struct App {
@@ -22,6 +22,9 @@ impl Response {
     }
     fn asset(content_type: &'static str, body: &'static str) -> Self {
         Response { status: 200, content_type, body: body.as_bytes().to_vec() }
+    }
+    fn calendar(body: String) -> Self {
+        Response { status: 200, content_type: "text/calendar; charset=utf-8", body: body.into_bytes() }
     }
     pub fn empty(status: u16) -> Self {
         Response { status, content_type: "text/plain", body: Vec::new() }
@@ -134,6 +137,11 @@ pub fn handle(app: &App, method: &str, url: &str, body: &str) -> Response {
     }
 }
 
+/// Like query_get, but keeps an empty value ("alarms=" means no reminders).
+fn query_get_raw(query: &str, key: &str) -> Option<String> {
+    query_pairs(query).into_iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
 fn query_get(query: &str, key: &str) -> Option<String> {
     query_pairs(query).into_iter().find(|(k, _)| k == key).map(|(_, v)| v).filter(|v| !v.is_empty())
 }
@@ -152,6 +160,19 @@ fn route(app: &App, method: &str, path: &str, query: &str, body: &str) -> Result
         (_, ["mcp"]) => Response::empty(405),
 
         ("GET", ["api", "platforms"]) => return ok(200, platforms_json()),
+
+        ("GET", ["calendar.ics"]) => {
+            let q: serde_json::Map<String, Value> =
+                query_pairs(query).into_iter().map(|(k, v)| (k, Value::String(v))).collect();
+            let posts = store.list_posts(&filter_from_json(&Value::Object(q))?)?;
+            let alarms = ics::parse_alarms(query_get_raw(query, "alarms").as_deref())?;
+            Response::calendar(ics::calendar(&posts, &alarms))
+        }
+        ("GET", ["api", "posts", id, "ics"]) => {
+            let post = store.get_post(parse_id(id)?)?;
+            let alarms = ics::parse_alarms(query_get_raw(query, "alarms").as_deref())?;
+            Response::calendar(ics::calendar(&[post], &alarms))
+        }
 
         ("GET", ["api", "projects"]) => return ok(200, store.list_projects()?),
         ("POST", ["api", "projects"]) => {

@@ -107,7 +107,7 @@ fn mcp_tools() {
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["list_projects", "create_project", "list_posts", "create_post", "update_post", "delete_post",
         "list_categories", "set_category", "list_guides", "get_guide", "list_frameworks", "annotate_post",
-        "list_annotations", "remove_annotation", "check_post"]);
+        "list_annotations", "remove_annotation", "export_calendar", "check_post"]);
     assert!(list["result"]["tools"].as_array().unwrap().iter().all(|t| t["inputSchema"]["type"] == "object"));
 
     let made = rpc(&s, "tools/call", json!({"name": "create_post", "arguments": {
@@ -438,4 +438,53 @@ fn example_guides_parse() {
     assert_eq!(summary, [("aida", 4), ("problem-agitate-solve", 3), ("before-after-bridge", 3), ("specific-numbers", 2), ("short-paragraphs", 0)]);
     assert_eq!(g.banned_words().len(), 6);
     assert_eq!(g.list().len(), 2);
+}
+
+fn unfold(ics: &str) -> String {
+    ics.replace("\r\n ", "")
+}
+
+#[test]
+fn calendar_export() {
+    let s = app(Store::open_in_memory().unwrap());
+    let long = "Hook, with; commas\nand a second line that is long enough to need folding past seventy-five octets: é è ü";
+    let (_, timed) = call(&s, "POST", "/api/posts", json!({"project_id": 1, "title": "Launch", "description": long,
+        "date": "2026-12-15", "time": "19:30", "platforms": ["linkedin", "x"], "status": "scheduled"}));
+    let (_, untimed) = call(&s, "POST", "/api/posts", json!({"project_id": 1, "title": "Idea", "description": "Later",
+        "date": "2026-12-16", "platforms": ["blog"]}));
+
+    let r = api::handle(&s, "GET", "/calendar.ics", "");
+    assert_eq!((r.status, r.content_type), (200, "text/calendar; charset=utf-8"));
+    let raw = String::from_utf8(r.body).unwrap();
+    assert!(raw.split("\r\n").all(|l| l.len() <= 75), "lines must be folded");
+    let ics = unfold(&raw);
+    assert!(ics.starts_with("BEGIN:VCALENDAR\r\n") && ics.ends_with("END:VCALENDAR\r\n"));
+    assert_eq!(ics.matches("BEGIN:VEVENT").count(), 2);
+    assert!(ics.contains(&format!("UID:post-{}@content-calendar", timed["id"])));
+    assert!(ics.contains("DTSTART:20261215T193000\r\nDURATION:PT15M"));
+    assert!(ics.contains("SUMMARY:Post on LinkedIn\\, X: Launch"));
+    assert!(ics.contains("DESCRIPTION:Hook\\, with\\; commas\\nand a second line"));
+    assert!(ics.contains("é è ü"));
+    assert!(ics.contains("TRIGGER:-PT60M") && ics.contains("TRIGGER:PT0M"));
+    assert!(ics.contains("DTSTART;VALUE=DATE:20261216\r\nDURATION:P1D"));
+    assert!(ics.contains("TRIGGER:PT480M"), "all-day reminders count back from 9:00");
+
+    let filtered = unfold(&String::from_utf8(api::handle(&s, "GET", "/calendar.ics?status=scheduled&alarms=30", "").body).unwrap());
+    assert_eq!(filtered.matches("BEGIN:VEVENT").count(), 1);
+    assert_eq!(filtered.matches("BEGIN:VALARM").count(), 1);
+    assert!(filtered.contains("TRIGGER:-PT30M"));
+    let silent = String::from_utf8(api::handle(&s, "GET", &format!("/api/posts/{}/ics?alarms=", untimed["id"]), "").body).unwrap();
+    assert_eq!((silent.matches("BEGIN:VEVENT").count(), silent.matches("BEGIN:VALARM").count()), (1, 0));
+    assert_eq!(api::handle(&s, "GET", "/calendar.ics?alarms=soon", "").status, 400);
+    assert_eq!(api::handle(&s, "GET", "/api/posts/999/ics", "").status, 404);
+
+    let out = rpc(&s, "tools/call", json!({"name": "export_calendar", "arguments": {"post_ids": [timed["id"]], "alarms": [120]}}));
+    let v: Value = serde_json::from_str(out["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let e = &v["events"][0];
+    assert_eq!((e["summary"].as_str(), e["time"].as_str(), e["all_day"].as_bool()), (Some("Post on LinkedIn, X: Launch"), Some("19:30"), Some(false)));
+    assert_eq!(e["reminders_minutes_before"], json!([120]));
+    assert!(unfold(v["ics"].as_str().unwrap()).contains("TRIGGER:-PT120M"));
+    let all = rpc(&s, "tools/call", json!({"name": "export_calendar", "arguments": {"project_id": 1}}));
+    let v: Value = serde_json::from_str(all["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v["events"].as_array().unwrap().len(), 2);
 }

@@ -43,6 +43,7 @@ The database is created at `data/calendar.db` on first start, with one project c
 2. `list_projects` for a `project_id`, then `create_post` with `platforms`, `status: "draft"` and a date.
 3. `annotate_post` with one `{framework, part, quote}` per tagged part.
 4. `check_post`. Revise with `update_post`, re-tag anything listed in `dropped_annotations`, and check again.
+5. Add a reminder to the user's own calendar for every post you schedule. See [Reminders](#reminders-in-the-users-calendar).
 
 Example calls:
 
@@ -53,6 +54,32 @@ Example calls:
 ```
 
 Keep personal rules and frameworks in the guides folder, never in this repo.
+
+## Reminders in the user's calendar
+
+**Rule:** whenever you create, date or reschedule a post, also put it in the user's preferred calendar, so they get reminded to publish it.
+
+1. **Know the preferred calendar.** Read `get_guide("PREFERENCES")` if it exists. If it doesn't, ask the user once: which calendar app and which calendar (for example Google, Apple Calendar, Outlook), and how long before each post they want reminders. Then save the answer as `PREFERENCES.md` in the guides folder, e.g.:
+   ```md
+   # Preferences
+   Reminders calendar: Google, "me@example.com", via Apple Calendar on this Mac
+   Reminders: 60 and 0 minutes before
+   ```
+2. **Get the events** with `export_calendar` (pass `post_ids`, or a `project_id` with `from`/`to`). Each event has a `summary`, local `date` and `time`, the post text as `description`, the reminder offsets, and a stable `uid`.
+3. **Add them** with the best tool you have, in this order:
+   - a calendar MCP server for that provider (Google Calendar, Outlook), creating one event per post with its reminders;
+   - on macOS, Calendar.app through `osascript` (it syncs to whatever account the chosen calendar belongs to):
+     ```applescript
+     tell application "Calendar"
+       set e to make new event at end of events of calendar "NAME" with properties {summary:"…", start date:d, end date:(d + 15 * minutes), description:"…"}
+       tell e to make new display alarm at end of display alarms with properties {trigger interval:-60}
+     end tell
+     ```
+   - otherwise, save the `ics` text to a file and give it to the user to import, or open it (`open posts.ics` on macOS).
+4. **Avoid duplicates.** Before adding, look for an existing event with the same `summary` or the post's `uid` and update it instead. When a post's text, date or time changes, or it's deleted, update or remove its event too.
+5. **Tell the user** which calendar the events went into and when the reminders fire.
+
+For a read-only view in any calendar app, subscribe to `http://127.0.0.1:4747/calendar.ics`. It only works on the machine running the server, so phones won't see it; use the steps above for reminders that reach a phone.
 
 ## Guides and frameworks
 
@@ -106,6 +133,8 @@ JSON in, JSON out. Errors return `{"error": "..."}` with status 400 or 404. Crea
 | POST | `/api/posts/:id/annotations` | `{"framework", "part", "quote", "occurrence"?, "color"?}` or `{"annotations": [...]}`. Returns `created` and the full list |
 | GET / DELETE | `/api/annotations/:id` | |
 | GET | `/api/posts/:id/check` | `?min_frameworks=3`. Frameworks used, fold, long paragraphs, listed words, `passes` |
+| GET | `/calendar.ics` | All matching posts as an iCalendar file with reminders. Same filters as `/api/posts`, plus `alarms=60,0` (minutes before; empty for none) |
+| GET | `/api/posts/:id/ics` | One post as an iCalendar file; takes `alarms` |
 | GET | `/api/frameworks` | Parsed `FRAMEWORKS.md`, the default `min_frameworks` and the colour palette |
 | GET | `/api/guides` | Guides folder path and its `.md` files |
 | GET | `/api/guides/:name` | One guide's Markdown (`name` with or without `.md`) |
@@ -138,6 +167,7 @@ Streamable-HTTP endpoint at `/mcp` (JSON-RPC 2.0, plain JSON responses, no SSE).
 | `list_frameworks` | Structured frameworks with parts and colours |
 | `annotate_post`, `list_annotations`, `remove_annotation` | Tag parts of a post by quoting them |
 | `check_post` | Frameworks used versus `min_frameworks`, fold, long paragraphs, listed words |
+| `export_calendar` | Posts as calendar events (and an `.ics` file) with reminders, for the user's own calendar |
 
 Guides are also MCP resources (`resources/list`, `resources/read`, URIs like `guide:///STYLE.md`).
 
