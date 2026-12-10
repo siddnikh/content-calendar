@@ -2,6 +2,8 @@
 name = "content-calendar"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+description = "A local content calendar with a REST API and an MCP server for writing agents"
 rust-version = "1.87"
 resolver = "3"
 
