@@ -394,6 +394,8 @@ async function openPost(post, date) {
   form.querySelector(`input[name=status][value="${p.status}"]`).checked = true;
   form.project_id.replaceChildren(...state.projects.map((x) => el("option", { value: x.id, textContent: x.name, selected: x.id === p.project_id })));
   await fillCategorySelect(p.project_id, p.category_id);
+  await loadPreviewData(post).catch((e) => toast(e.message, true));
+  setMode(sessionStorage.getItem("cc.mode") === "preview" && post ? "preview" : "write");
   $("#post-dlg").showModal();
   if (!post) form.title.focus();
 }
@@ -423,11 +425,13 @@ form.addEventListener("submit", async (e) => {
   save.disabled = true;
   save.textContent = "Saving…";
   try {
-    if (state.editing) await api("PATCH", `/api/posts/${state.editing.id}`, body);
+    let dropped = [];
+    if (state.editing) dropped = (await api("PATCH", `/api/posts/${state.editing.id}`, body)).dropped_annotations ?? [];
     else await api("POST", "/api/posts", body);
     localStorage.setItem("cc.lastPlatforms", JSON.stringify(body.platforms));
     $("#post-dlg").close();
-    toast(state.editing ? "Saved" : "Post added");
+    if (dropped.length) toast(`Saved. Removed ${dropped.length} tag${dropped.length === 1 ? "" : "s"} whose text is gone: ${dropped.map((a) => a.part).join(", ")}`);
+    else toast(state.editing ? "Saved" : "Post added");
     await loadPosts();
   } catch (ex) {
     err.textContent = ex.message;
@@ -452,6 +456,296 @@ $("#post-delete").addEventListener("click", async () => {
   } catch (e) {
     toast(e.message, true);
   }
+});
+
+// ---------- preview & annotations
+
+const FOLD_CHARS = 210;
+const FOLD_LINES = 3;
+const preview = { frameworks: [], min: 3, annotations: [] };
+
+// Offsets from the server count code points, so all slicing here goes through Array.from.
+function foldOffset(chars) {
+  let nl = 0;
+  let byLines = null;
+  for (let i = 0; i < chars.length; i++) {
+    if (chars[i] === "\n" && ++nl === FOLD_LINES) {
+      byLines = i;
+      break;
+    }
+  }
+  const off = byLines !== null && byLines < FOLD_CHARS ? byLines : FOLD_CHARS;
+  if (off >= chars.length || !chars.slice(off).join("").trim()) return null;
+  return off;
+}
+
+const frameworkName = (key) => preview.frameworks.find((f) => f.key === key)?.name ?? key;
+
+async function loadPreviewData(post) {
+  const [fw, anns] = await Promise.all([
+    api("GET", "/api/frameworks").catch(() => ({ frameworks: [], min_frameworks: 3 })),
+    post ? api("GET", `/api/posts/${post.id}/annotations`) : [],
+  ]);
+  preview.frameworks = fw.frameworks;
+  preview.min = fw.min_frameworks;
+  preview.annotations = anns;
+}
+
+function previewMode() {
+  return form.mode.value === "preview";
+}
+
+function setMode(mode) {
+  form.querySelector(`input[name=mode][value="${mode}"]`).checked = true;
+  form.description.closest("label").hidden = mode === "preview";
+  $("#preview").hidden = mode !== "preview";
+  closeAnnPop();
+  if (mode === "preview") renderPreview();
+}
+
+const isDirty = () => !state.editing || form.description.value !== state.editing.description;
+
+function renderPreview() {
+  const text = form.description.value;
+  const chars = Array.from(text);
+  const project = state.projects.find((p) => p.id === Number(form.project_id.value));
+  $("#preview-name").textContent = project?.name ?? "Your post";
+  $("#preview-avatar").textContent = (project?.name ?? "?").trim().charAt(0).toUpperCase();
+
+  const valid = preview.annotations.filter((a) => chars.slice(a.start, a.end).join("") === a.quote);
+  const stale = preview.annotations.length - valid.length;
+  const fold = foldOffset(chars);
+  let foldDone = fold === null;
+
+  const appendText = (parent, s, e) => {
+    if (!foldDone && fold >= s && fold < e) {
+      foldDone = true;
+      // Keep a newline that sits on the fold above the marker, so it does not add a blank line below.
+      const cut = chars[fold] === "\n" ? fold + 1 : fold;
+      if (cut > s) parent.append(chars.slice(s, cut).join(""));
+      parent.append(el("span", { className: "fold", title: "Where the feed cuts the post" }));
+      if (e > cut) parent.append(chars.slice(cut, e).join(""));
+      return;
+    }
+    if (e > s) parent.append(chars.slice(s, e).join(""));
+  };
+
+  // Nest boxes; a box that crosses its parent's end is split into two pieces.
+  const build = (parent, from, to, list) => {
+    let pos = from;
+    while (list.length) {
+      const a = list.shift();
+      const start = Math.max(a.start, pos);
+      if (a.end <= start) continue;
+      appendText(parent, pos, start);
+      const inner = [];
+      while (list.length && list[0].start < a.end) {
+        const c = list.shift();
+        if (c.end <= a.end) inner.push(c);
+        else {
+          inner.push({ ...c, end: a.end });
+          list.push({ ...c, start: a.end });
+          list.sort((x, y) => x.start - y.start || y.end - x.end);
+        }
+      }
+      const span = el("span", { className: "ann", title: `${frameworkName(a.framework)} · ${a.part}` });
+      span.style.setProperty("--c", a.color);
+      span.dataset.id = a.id;
+      build(span, start, a.end, inner);
+      parent.append(span);
+      pos = a.end;
+    }
+    appendText(parent, pos, to);
+  };
+  const body = $("#preview-body");
+  body.replaceChildren();
+  build(body, 0, chars.length, valid.map((a) => ({ ...a })).sort((x, y) => x.start - y.start || y.end - x.end));
+  if (!chars.length) body.append(el("span", { className: "empty", textContent: "Nothing written yet." }));
+
+  const seen = new Map();
+  for (const a of valid) {
+    const k = `${a.framework}\u0000${a.part}`;
+    if (!seen.has(k)) seen.set(k, a);
+  }
+  $("#preview-legend").replaceChildren(
+    ...[...seen.values()].map((a) => {
+      const s = el("span", { textContent: a.part, title: frameworkName(a.framework) });
+      s.style.setProperty("--c", a.color);
+      return s;
+    }),
+  );
+
+  const used = new Set(valid.map((a) => a.framework));
+  const row = $("#preview-frameworks");
+  const total = preview.frameworks.length;
+  const count = el("span", {
+    className: "count" + (used.size >= preview.min ? " ok" : ""),
+    textContent: total ? `${used.size} of ${total} frameworks` : `${used.size} framework${used.size === 1 ? "" : "s"}`,
+    title: `Aim for at least ${preview.min}`,
+  });
+  const chips = preview.frameworks.map((f) => {
+    const first = valid.find((a) => a.framework === f.key);
+    const c = el("span", { className: "chip" + (first ? " used" : ""), textContent: f.name, title: f.description });
+    if (first) c.style.setProperty("--c", first.color);
+    return c;
+  });
+  row.replaceChildren(count, ...chips);
+  if (!total) row.append(el("span", { textContent: "· add FRAMEWORKS.md to the guides folder to list them" }));
+
+  const note = $("#preview-note");
+  const msgs = [];
+  if (stale) msgs.push(`${stale} tag${stale === 1 ? "" : "s"} no longer match the edited text; saving re-anchors or drops them.`);
+  if (!state.editing) msgs.push("Save the post to tag text.");
+  note.textContent = msgs.join(" ");
+  note.hidden = !msgs.length;
+}
+
+function closeAnnPop() {
+  $("#ann-pop").hidden = true;
+}
+
+function placePop(pop, rect) {
+  const box = $("#preview").getBoundingClientRect();
+  pop.hidden = false;
+  const left = Math.min(Math.max(rect.left - box.left, 0), Math.max(box.width - pop.offsetWidth, 0));
+  pop.style.left = `${left}px`;
+  pop.style.top = `${rect.bottom - box.top + 6}px`;
+}
+
+function charOffsetOf(container, node, offset) {
+  const r = document.createRange();
+  r.setStart(container, 0);
+  r.setEnd(node, offset);
+  return Array.from(r.toString()).length;
+}
+
+// Matches the server: non-overlapping exact matches, in order.
+function occurrenceAt(text, quote, startChar) {
+  const starts = [];
+  for (let i = text.indexOf(quote); i !== -1; i = text.indexOf(quote, i + quote.length)) starts.push(Array.from(text.slice(0, i)).length);
+  const k = starts.indexOf(startChar);
+  return { total: starts.length, occurrence: k + 1 };
+}
+
+function openTagPop(range) {
+  const pop = $("#ann-pop");
+  const body = $("#preview-body");
+  let quote = range.toString();
+  let start = charOffsetOf(body, range.startContainer, range.startOffset);
+  const lead = quote.length - quote.trimStart().length;
+  start += Array.from(quote.slice(0, lead)).length;
+  quote = quote.trim();
+  if (!quote) return;
+  if (isDirty()) {
+    pop.replaceChildren(el("div", { textContent: state.editing ? "Save your edits first, then tag the text." : "Save the post first, then tag the text." }));
+    return placePop(pop, range.getBoundingClientRect());
+  }
+  const fwSel = el("select", { ariaLabel: "Framework" });
+  const partWrap = el("div");
+  const fws = preview.frameworks;
+  if (fws.length) fwSel.append(...fws.map((f) => el("option", { value: f.key, textContent: f.number ? `${f.number}. ${f.name}` : f.name })));
+  const fwFree = el("input", { placeholder: "Framework", ariaLabel: "Framework" });
+  const partField = () => {
+    const f = fws.find((x) => x.key === fwSel.value);
+    if (f && f.parts.length) {
+      const sel = el("select", { ariaLabel: "Part" });
+      sel.append(...f.parts.map((p) => el("option", { value: p.label, textContent: p.label })));
+      const sw = el("span", { className: "swatch" });
+      const sync = () => sw.style.setProperty("--c", f.parts.find((p) => p.label === sel.value)?.color);
+      sel.addEventListener("change", sync);
+      sync();
+      partWrap.replaceChildren(sel);
+      partWrap.prepend(sw);
+      partWrap.style.display = "flex";
+      partWrap.style.alignItems = "center";
+    } else {
+      partWrap.replaceChildren(el("input", { placeholder: "Part label", ariaLabel: "Part" }));
+    }
+  };
+  fwSel.addEventListener("change", partField);
+  partField();
+  const add = el("button", { type: "button", className: "btn primary", textContent: "Tag" });
+  const cancel = el("button", { type: "button", className: "btn", textContent: "Cancel" });
+  cancel.addEventListener("click", closeAnnPop);
+  add.addEventListener("click", async () => {
+    const part = partWrap.querySelector("select, input").value.trim();
+    const framework = fws.length ? fwSel.value : fwFree.value.trim();
+    if (!framework || !part) return toast("Pick a framework and a part.", true);
+    const { total, occurrence } = occurrenceAt(state.editing.description, quote, start);
+    const body = { framework, part, quote };
+    if (total > 1 && occurrence > 0) body.occurrence = occurrence;
+    add.disabled = true;
+    try {
+      const r = await api("POST", `/api/posts/${state.editing.id}/annotations`, body);
+      preview.annotations = r.annotations;
+      closeAnnPop();
+      window.getSelection().removeAllRanges();
+      renderPreview();
+      toast("Tagged");
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      add.disabled = false;
+    }
+  });
+  pop.replaceChildren(
+    el("div", { className: "q", textContent: `“${quote}”` }),
+    fws.length ? fwSel : fwFree,
+    partWrap,
+    el("div", { className: "acts" }, cancel, add),
+  );
+  placePop(pop, range.getBoundingClientRect());
+  (fws.length ? fwSel : fwFree).focus({ preventScroll: true });
+}
+
+function openBoxPop(span) {
+  const a = preview.annotations.find((x) => String(x.id) === span.dataset.id);
+  if (!a) return;
+  const pop = $("#ann-pop");
+  const del = el("button", { type: "button", className: "btn danger", textContent: "Remove" });
+  const close = el("button", { type: "button", className: "btn", textContent: "Close" });
+  close.addEventListener("click", closeAnnPop);
+  del.addEventListener("click", async () => {
+    try {
+      await api("DELETE", `/api/annotations/${a.id}`);
+      preview.annotations = preview.annotations.filter((x) => x.id !== a.id);
+      closeAnnPop();
+      renderPreview();
+      toast("Tag removed");
+    } catch (e) {
+      toast(e.message, true);
+    }
+  });
+  const label = el("div", {}, el("span", { className: "swatch" }), `${frameworkName(a.framework)} · ${a.part}`);
+  label.firstChild.style.setProperty("--c", a.color);
+  pop.replaceChildren(label, el("div", { className: "q", textContent: `“${a.quote}”` }), el("div", { className: "acts" }, close, del));
+  placePop(pop, span.getBoundingClientRect());
+}
+
+function onPreviewPointerUp(e) {
+  if (e.target.closest("#ann-pop")) return;
+  // Let the selection settle (touch handles, double-click word select) before reading it.
+  setTimeout(() => {
+    const sel = window.getSelection();
+    const body = $("#preview-body");
+    if (sel.rangeCount && !sel.isCollapsed) {
+      const range = sel.getRangeAt(0);
+      if (body.contains(range.startContainer) && body.contains(range.endContainer)) return openTagPop(range);
+    }
+    const box = e.target.closest(".ann");
+    if (box) return openBoxPop(box);
+    closeAnnPop();
+  }, 10);
+}
+$("#preview-body").addEventListener("mouseup", onPreviewPointerUp);
+$("#preview-body").addEventListener("touchend", onPreviewPointerUp);
+$("#desc-mode").addEventListener("change", () => {
+  sessionStorage.setItem("cc.mode", form.mode.value);
+  setMode(form.mode.value);
+});
+form.description.addEventListener("input", () => previewMode() && renderPreview());
+document.addEventListener("mousedown", (e) => {
+  if (!$("#ann-pop").hidden && !e.target.closest("#ann-pop, #preview-body")) closeAnnPop();
 });
 
 // ---------- project & categories

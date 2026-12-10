@@ -51,7 +51,27 @@
       <button type="button" class="icon-btn" data-close aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
     </div>
     <label>Title<input name="title" required autocomplete="off" placeholder="What is this post about?"></label>
-    <label>Description<textarea name="description" required rows="6" placeholder="Draft copy, hooks, links, notes…"></textarea></label>
+    <div class="desc-head">
+      <span id="desc-label">Description</span>
+      <div class="seg mini" id="desc-mode" role="radiogroup" aria-label="Description view">
+        <label><input type="radio" name="mode" value="write" checked><span>Write</span></label>
+        <label><input type="radio" name="mode" value="preview"><span>Preview</span></label>
+      </div>
+    </div>
+    <label class="desc-field"><span class="sr-only">Description</span><textarea name="description" required rows="6" aria-labelledby="desc-label" placeholder="Draft copy, hooks, links, notes…"></textarea></label>
+    <div class="preview" id="preview" hidden>
+      <article class="li-card">
+        <header class="li-head">
+          <span class="li-avatar" id="preview-avatar" aria-hidden="true"></span>
+          <span class="li-who"><b id="preview-name"></b><small>Preview · select text to tag it</small></span>
+        </header>
+        <div class="li-body" id="preview-body"></div>
+      </article>
+      <div class="legend" id="preview-legend"></div>
+      <div class="fw-row" id="preview-frameworks"></div>
+      <p class="preview-note" id="preview-note" hidden></p>
+      <div class="ann-pop" id="ann-pop" role="dialog" aria-label="Tag selection" hidden></div>
+    </div>
     <div class="row">
       <label>Date<input name="date" type="date" required></label>
       <label><span>Time <small>(optional)</small></span><input name="time" type="time"></label>
