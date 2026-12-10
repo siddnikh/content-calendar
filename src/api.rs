@@ -1,6 +1,14 @@
-use crate::db::{platforms_json, Error, PostFilter, Store};
-use crate::mcp;
+use crate::db::{platforms_json, AnnotationSpec, Error, PostFilter, Store};
+use crate::guides::{Framework, Guides, BANNED_WORDS_FILE, FRAMEWORKS_FILE, PALETTE};
+use crate::{mcp, text};
 use serde_json::{json, Value};
+
+pub struct App {
+    pub store: Store,
+    pub guides: Guides,
+}
+
+pub const DEFAULT_MIN_FRAMEWORKS: usize = 3;
 
 pub struct Response {
     pub status: u16,
@@ -118,15 +126,20 @@ pub fn filter_from_json(v: &Value) -> Result<PostFilter, Error> {
     })
 }
 
-pub fn handle(store: &Store, method: &str, url: &str, body: &str) -> Response {
+pub fn handle(app: &App, method: &str, url: &str, body: &str) -> Response {
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
-    match route(store, method, path, query, body) {
+    match route(app, method, path, query, body) {
         Ok(r) => r,
         Err(e) => error_response(&e),
     }
 }
 
-fn route(store: &Store, method: &str, path: &str, query: &str, body: &str) -> Result<Response, Error> {
+fn query_get(query: &str, key: &str) -> Option<String> {
+    query_pairs(query).into_iter().find(|(k, _)| k == key).map(|(_, v)| v).filter(|v| !v.is_empty())
+}
+
+fn route(app: &App, method: &str, path: &str, query: &str, body: &str) -> Result<Response, Error> {
+    let store = &app.store;
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
     let r = match (method, segs.as_slice()) {
         ("GET", [""]) => Response::asset("text/html; charset=utf-8", INDEX_HTML),
@@ -134,7 +147,7 @@ fn route(store: &Store, method: &str, path: &str, query: &str, body: &str) -> Re
         ("GET", ["app.js"]) => Response::asset("text/javascript; charset=utf-8", APP_JS),
         ("GET", ["icons.js"]) => Response::asset("text/javascript; charset=utf-8", ICONS_JS),
 
-        ("POST", ["mcp"]) => return Ok(mcp::handle(store, body)),
+        ("POST", ["mcp"]) => return Ok(mcp::handle(app, body)),
         // No server-initiated SSE stream; the spec allows 405 here.
         (_, ["mcp"]) => Response::empty(405),
 
@@ -163,8 +176,23 @@ fn route(store: &Store, method: &str, path: &str, query: &str, body: &str) -> Re
         }
         ("POST", ["api", "posts"]) => return ok(201, store.create_post(&parse_body(body)?)?),
         ("GET", ["api", "posts", id]) => return ok(200, store.get_post(parse_id(id)?)?),
-        ("PATCH" | "PUT", ["api", "posts", id]) => {
-            return ok(200, store.update_post(parse_id(id)?, &parse_body(body)?)?)
+        ("PATCH" | "PUT", ["api", "posts", id]) => return ok(200, update_post(store, parse_id(id)?, &parse_body(body)?)?),
+        ("GET", ["api", "posts", id, "annotations"]) => return ok(200, store.list_annotations(parse_id(id)?)?),
+        ("POST", ["api", "posts", id, "annotations"]) => {
+            return ok(201, annotate(app, parse_id(id)?, &parse_body(body)?)?);
+        }
+        ("GET", ["api", "posts", id, "check"]) => {
+            let min = query_get(query, "min_frameworks").map(|m| parse_id(&m)).transpose()?;
+            return ok(200, check_post(app, parse_id(id)?, min.map(|m| m.max(0) as usize))?);
+        }
+        ("GET", ["api", "annotations", id]) => return ok(200, store.get_annotation(parse_id(id)?)?),
+        ("DELETE", ["api", "annotations", id]) => return ok(200, json!({ "deleted": store.delete_annotation(parse_id(id)?)? })),
+
+        ("GET", ["api", "frameworks"]) => return ok(200, frameworks_json(&app.guides)),
+        ("GET", ["api", "guides"]) => return ok(200, guides_json(&app.guides)),
+        ("GET", ["api", "guides", name]) => {
+            let (info, content) = app.guides.get(&percent_decode(name))?;
+            return ok(200, json!({ "name": info.name, "file": info.file, "title": info.title, "content": content }));
         }
         ("DELETE", ["api", "posts", id]) => {
             let id = parse_id(id)?;
@@ -173,8 +201,7 @@ fn route(store: &Store, method: &str, path: &str, query: &str, body: &str) -> Re
         }
 
         ("GET", ["api", "categories"]) => {
-            let pid = query_pairs(query).into_iter().find(|(k, _)| k == "project_id").map(|(_, v)| v);
-            let pid = pid.filter(|s| !s.is_empty()).map(|s| parse_id(&s)).transpose()?;
+            let pid = query_get(query, "project_id").map(|s| parse_id(&s)).transpose()?;
             return ok(200, store.list_categories(pid)?);
         }
         ("POST", ["api", "categories"]) => {
@@ -196,4 +223,106 @@ fn route(store: &Store, method: &str, path: &str, query: &str, body: &str) -> Re
         _ => Response::json(404, &json!({ "error": "not found" })),
     };
     Ok(r)
+}
+
+/// The post plus `dropped_annotations`: boxes deleted because their quote no longer appears.
+pub fn update_post(store: &Store, id: i64, patch: &Value) -> Result<Value, Error> {
+    let (post, dropped) = store.update_post_reporting(id, patch)?;
+    let mut v = json!(post);
+    v["dropped_annotations"] = json!(dropped);
+    Ok(v)
+}
+
+/// Body is one annotation `{framework, part, quote, occurrence?, color?}` or `{annotations: [...]}`.
+pub fn annotate(app: &App, post_id: i64, body: &Value) -> Result<Value, Error> {
+    let items = match body.get("annotations") {
+        Some(Value::Array(a)) => a.clone(),
+        Some(_) => return Err(Error::BadRequest("annotations must be an array".into())),
+        None => vec![body.clone()],
+    };
+    let specs: Vec<AnnotationSpec> = items
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| {
+            serde_json::from_value(v).map_err(|e| Error::BadRequest(format!("annotation {}: {e}", i + 1)))
+        })
+        .collect::<Result<_, _>>()?;
+    let created = app.store.add_annotations(post_id, &specs, &app.guides.frameworks())?;
+    Ok(json!({ "created": created, "annotations": app.store.list_annotations(post_id)? }))
+}
+
+pub fn frameworks_json(g: &Guides) -> Value {
+    let palette: serde_json::Map<String, Value> =
+        PALETTE.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+    json!({
+        "source": g.dir.join(FRAMEWORKS_FILE).exists().then_some(FRAMEWORKS_FILE),
+        "min_frameworks": DEFAULT_MIN_FRAMEWORKS,
+        "frameworks": g.frameworks(),
+        "palette": palette,
+    })
+}
+
+pub fn guides_json(g: &Guides) -> Value {
+    json!({ "dir": g.dir.display().to_string(), "guides": g.list() })
+}
+
+pub fn check_post(app: &App, post_id: i64, min_frameworks: Option<usize>) -> Result<Value, Error> {
+    let post = app.store.get_post(post_id)?;
+    let anns = app.store.list_annotations(post_id)?;
+    let defs = app.guides.frameworks();
+    let min = min_frameworks.unwrap_or(DEFAULT_MIN_FRAMEWORKS);
+
+    let mut used: Vec<Value> = Vec::new();
+    let mut keys: Vec<&str> = anns.iter().map(|a| a.framework.as_str()).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    for key in &keys {
+        let def = Framework::find(&defs, key);
+        let mut tagged: Vec<&str> = anns.iter().filter(|a| a.framework == *key).map(|a| a.part.as_str()).collect();
+        tagged.sort_unstable();
+        tagged.dedup();
+        let missing: Vec<&str> = def
+            .map(|f| f.parts.iter().map(|p| p.label.as_str()).filter(|l| !tagged.iter().any(|t| t.eq_ignore_ascii_case(l))).collect())
+            .unwrap_or_default();
+        used.push(json!({
+            "key": key, "name": def.map_or(*key, |f| f.name.as_str()), "number": def.and_then(|f| f.number),
+            "parts_tagged": tagged, "missing_parts": missing,
+        }));
+    }
+
+    let fold = text::fold(&post.description);
+    let long_blocks: Vec<text::Block> =
+        text::blocks(&post.description).into_iter().filter(|b| b.lines > text::MAX_BLOCK_LINES).collect();
+    let banned = app.guides.banned_words();
+    let hits = text::find_words(&post.description, &banned);
+
+    let mut issues = Vec::new();
+    if keys.len() < min {
+        issues.push(format!("{} of {} required frameworks tagged", keys.len(), min));
+    }
+    for b in &long_blocks {
+        issues.push(format!("block at {}..{} runs about {} lines on a phone (max {})", b.start, b.end, b.lines, text::MAX_BLOCK_LINES));
+    }
+    for h in &hits {
+        issues.push(format!("listed word \"{}\" at {}: ...{}...", h.word, h.start, h.context));
+    }
+    Ok(json!({
+        "post_id": post_id,
+        "passes": issues.is_empty(),
+        "issues": issues,
+        "frameworks": {
+            "used": used, "count": keys.len(), "available": defs.len(),
+            "min_frameworks": min, "meets_min": keys.len() >= min,
+        },
+        "fold": fold,
+        "fold_rule": format!("about {} characters or {} lines, whichever comes first", text::FOLD_CHARS, text::FOLD_LINES),
+        "long_blocks": long_blocks,
+        "block_rule": format!("blocks over {} lines on a phone, estimated at {} characters per line", text::MAX_BLOCK_LINES, text::MOBILE_LINE_CHARS),
+        "banned_words": {
+            "source": (!banned.is_empty()).then_some(BANNED_WORDS_FILE),
+            "hits": hits,
+            "note": "A crude list match. It cannot judge tone or connotation; that review is the writer's job.",
+        },
+        "annotations": anns.len(),
+    }))
 }

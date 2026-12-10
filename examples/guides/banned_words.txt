@@ -1,0 +1,8 @@
+# Words and phrases check_post should flag, one per line. Matching is whole-word and case-insensitive.
+# This is a crude filter for obvious cases; judging tone is still the writer's job.
+synergy
+leverage
+game-changer
+delve
+unlock
+in today's fast-paced world

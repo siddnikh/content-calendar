@@ -1,6 +1,8 @@
 pub mod api;
 pub mod db;
+pub mod guides;
 pub mod mcp;
+pub mod text;
 
 #[cfg(test)]
 mod tests;

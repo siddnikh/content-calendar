@@ -1,3 +1,5 @@
+use crate::guides::{cycle_color, slug, Framework};
+use crate::text;
 use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -41,6 +43,19 @@ CREATE TABLE IF NOT EXISTS post_platform (
     PRIMARY KEY (post_id, platform)
 );
 CREATE INDEX IF NOT EXISTS post_platform_platform ON post_platform(platform);
+CREATE TABLE IF NOT EXISTS annotation (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    post_id INTEGER NOT NULL REFERENCES post(id) ON DELETE CASCADE,
+    start_char INTEGER NOT NULL,
+    end_char INTEGER NOT NULL,
+    quote TEXT NOT NULL,
+    occurrence INTEGER NOT NULL,
+    framework TEXT NOT NULL,
+    part TEXT NOT NULL,
+    color TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+);
+CREATE INDEX IF NOT EXISTS annotation_post ON annotation(post_id, start_char);
 ";
 
 #[derive(Debug)]
@@ -99,6 +114,33 @@ pub struct Post {
     pub category_id: Option<i64>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// A coloured box around `quote`, which sits at char offsets [start, end) of the post description.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Annotation {
+    pub id: i64,
+    pub post_id: i64,
+    pub start: usize,
+    pub end: usize,
+    pub quote: String,
+    /// Which match of `quote` (1-based) the box is on, when the quote appears more than once.
+    pub occurrence: usize,
+    pub framework: String,
+    pub part: String,
+    pub color: String,
+    pub created_at: String,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct AnnotationSpec {
+    pub framework: String,
+    pub part: String,
+    pub quote: String,
+    #[serde(default)]
+    pub occurrence: Option<usize>,
+    #[serde(default)]
+    pub color: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -327,8 +369,14 @@ impl Store {
         self.get_post(id)
     }
 
-    /// Partial update: keys absent from `patch` keep their value; `null` clears optional fields.
     pub fn update_post(&self, id: i64, patch: &Value) -> Result<Post> {
+        Ok(self.update_post_reporting(id, patch)?.0)
+    }
+
+    /// Partial update: keys absent from `patch` keep their value; `null` clears optional fields.
+    /// When the description changes, annotations are re-anchored to their quote; the ones whose quote
+    /// is gone are deleted and returned.
+    pub fn update_post_reporting(&self, id: i64, patch: &Value) -> Result<(Post, Vec<Annotation>)> {
         let patch = patch.as_object().ok_or_else(|| bad("body must be a JSON object"))?;
         let mut merged: Map<String, Value> = match serde_json::to_value(self.get_post(id)?) {
             Ok(Value::Object(m)) => m,
@@ -345,6 +393,7 @@ impl Store {
         }
         let p: PostFields = serde_json::from_value(Value::Object(merged)).map_err(|e| bad(e.to_string()))?;
         let (p, platforms) = self.validate(p)?;
+        let old_description = self.get_post(id)?.description;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "UPDATE post SET project_id = ?1, title = ?2, description = ?3, date = ?4, time = ?5,
@@ -353,8 +402,126 @@ impl Store {
             params![p.project_id, p.title, p.description, p.date, p.time, p.status, p.category_id, id],
         )?;
         set_platforms(&tx, id, &platforms)?;
+        let mut dropped = Vec::new();
+        if p.description != old_description {
+            for a in self.list_annotations(id)? {
+                match text::reanchor(&p.description, &a.quote, a.start) {
+                    Some((s, e, occ)) => {
+                        let quote = text::slice_chars(&p.description, s, e);
+                        tx.execute(
+                            "UPDATE annotation SET start_char = ?1, end_char = ?2, occurrence = ?3, quote = ?4 WHERE id = ?5",
+                            params![s as i64, e as i64, occ as i64, quote, a.id],
+                        )?;
+                    }
+                    None => {
+                        tx.execute("DELETE FROM annotation WHERE id = ?1", [a.id])?;
+                        dropped.push(a);
+                    }
+                }
+            }
+        }
         tx.commit()?;
-        self.get_post(id)
+        Ok((self.get_post(id)?, dropped))
+    }
+
+    // ---- annotations
+
+    pub fn list_annotations(&self, post_id: i64) -> Result<Vec<Annotation>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, post_id, start_char, end_char, quote, occurrence, framework, part, color, created_at
+             FROM annotation WHERE post_id = ?1 ORDER BY start_char, end_char DESC, id",
+        )?;
+        let rows = st.query_map([post_id], annotation_row)?.collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_annotation(&self, id: i64) -> Result<Annotation> {
+        self.conn
+            .query_row(
+                "SELECT id, post_id, start_char, end_char, quote, occurrence, framework, part, color, created_at
+                 FROM annotation WHERE id = ?1",
+                [id],
+                annotation_row,
+            )
+            .optional()?
+            .ok_or_else(|| Error::NotFound(format!("annotation {id} not found")))
+    }
+
+    /// All-or-nothing: if any spec fails, nothing is stored and the error names each failing item.
+    /// `frameworks` empty means no framework file is configured, so any framework name is accepted.
+    /// Re-adding an identical box returns the existing annotation.
+    pub fn add_annotations(&self, post_id: i64, specs: &[AnnotationSpec], frameworks: &[Framework]) -> Result<Vec<Annotation>> {
+        let post = self.get_post(post_id)?;
+        if specs.is_empty() {
+            return Err(bad("no annotations given"));
+        }
+        let existing = self.list_annotations(post_id)?;
+        let mut planned: Vec<(usize, usize, usize, String, String, String, String)> = Vec::new();
+        let mut errors = Vec::new();
+        for (i, sp) in specs.iter().enumerate() {
+            let label = if specs.len() > 1 { format!("annotation {}: ", i + 1) } else { String::new() };
+            let resolved = (|| -> std::result::Result<_, String> {
+                let (fkey, part, defined_color) = resolve_part(frameworks, &sp.framework, &sp.part)?;
+                let (s, e, occ) = text::resolve_quote(&post.description, &sp.quote, sp.occurrence)?;
+                let color = match &sp.color {
+                    Some(c) => crate::guides::color_hex(c).ok_or_else(|| format!("color '{c}' is not a palette name or #rrggbb"))?,
+                    None => defined_color.unwrap_or_else(|| {
+                        let same = |f: &str, p: &str, c: &str| (f == fkey && p.eq_ignore_ascii_case(&part)).then(|| c.to_string());
+                        existing
+                            .iter()
+                            .find_map(|a| same(&a.framework, &a.part, &a.color))
+                            .or_else(|| planned.iter().find_map(|x| same(&x.3, &x.4, &x.5)))
+                            .unwrap_or_else(|| {
+                                let mut seen: Vec<&str> = existing.iter().filter(|a| a.framework == fkey).map(|a| a.part.as_str()).collect();
+                                seen.extend(planned.iter().filter(|x| x.3 == fkey).map(|x| x.4.as_str()));
+                                seen.sort_unstable_by_key(|p| p.to_lowercase());
+                                seen.dedup_by_key(|p| p.to_lowercase());
+                                cycle_color(seen.len())
+                            })
+                    }),
+                };
+                let quote = text::slice_chars(&post.description, s, e);
+                Ok((s, e, occ, fkey, part, color, quote))
+            })();
+            match resolved {
+                Ok(x) => planned.push(x),
+                Err(m) => errors.push(format!("{label}{m}")),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(bad(errors.join("; ")));
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut ids = Vec::new();
+        for (s, e, occ, fkey, part, color, quote) in planned {
+            let dup: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM annotation WHERE post_id = ?1 AND start_char = ?2 AND end_char = ?3
+                     AND framework = ?4 AND part = ?5",
+                    params![post_id, s as i64, e as i64, fkey, part],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            ids.push(match dup {
+                Some(id) => id,
+                None => {
+                    tx.execute(
+                        "INSERT INTO annotation (post_id, start_char, end_char, quote, occurrence, framework, part, color)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        params![post_id, s as i64, e as i64, quote, occ as i64, fkey, part, color],
+                    )?;
+                    tx.last_insert_rowid()
+                }
+            });
+        }
+        tx.commit()?;
+        ids.into_iter().map(|id| self.get_annotation(id)).collect()
+    }
+
+    pub fn delete_annotation(&self, id: i64) -> Result<Annotation> {
+        let a = self.get_annotation(id)?;
+        self.conn.execute("DELETE FROM annotation WHERE id = ?1", [id])?;
+        Ok(a)
     }
 
     pub fn delete_post(&self, id: i64) -> Result<()> {
@@ -476,6 +643,48 @@ fn post_row(r: &Row) -> rusqlite::Result<Post> {
         category_id: r.get("category_id")?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
+    })
+}
+
+/// Returns (framework key, canonical part label, colour from the framework file if it defines one).
+fn resolve_part(frameworks: &[Framework], framework: &str, part: &str) -> std::result::Result<(String, String, Option<String>), String> {
+    let part = part.trim();
+    if part.is_empty() {
+        return Err("part is required".into());
+    }
+    if frameworks.is_empty() {
+        let key = slug(framework);
+        if key.is_empty() {
+            return Err("framework is required".into());
+        }
+        return Ok((key, part.to_string(), None));
+    }
+    let f = Framework::find(frameworks, framework).ok_or_else(|| {
+        let keys: Vec<&str> = frameworks.iter().map(|f| f.key.as_str()).collect();
+        format!("unknown framework '{framework}'; use one of: {}", keys.join(", "))
+    })?;
+    if f.parts.is_empty() {
+        return Ok((f.key.clone(), part.to_string(), None));
+    }
+    let p = f.parts.iter().find(|p| p.label.eq_ignore_ascii_case(part) || slug(&p.label) == slug(part)).ok_or_else(|| {
+        let labels: Vec<&str> = f.parts.iter().map(|p| p.label.as_str()).collect();
+        format!("framework '{}' has no part '{part}'; parts are: {}", f.key, labels.join(", "))
+    })?;
+    Ok((f.key.clone(), p.label.clone(), Some(p.color.clone())))
+}
+
+fn annotation_row(r: &Row) -> rusqlite::Result<Annotation> {
+    Ok(Annotation {
+        id: r.get(0)?,
+        post_id: r.get(1)?,
+        start: r.get::<_, i64>(2)? as usize,
+        end: r.get::<_, i64>(3)? as usize,
+        quote: r.get(4)?,
+        occurrence: r.get::<_, i64>(5)? as usize,
+        framework: r.get(6)?,
+        part: r.get(7)?,
+        color: r.get(8)?,
+        created_at: r.get(9)?,
     })
 }
 

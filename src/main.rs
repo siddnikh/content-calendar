@@ -1,4 +1,4 @@
-use content_calendar::{api, db::Store};
+use content_calendar::{api, db::Store, guides::Guides};
 use std::io::Read;
 use tiny_http::{Header, Server};
 
@@ -15,8 +15,9 @@ fn main() {
     let db_path = std::env::var("CALENDAR_DB")
         .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/data/calendar.db").to_string());
     let store = Store::open(&db_path).unwrap_or_else(|e| panic!("cannot open {db_path}: {e}"));
+    let app = api::App { store, guides: Guides::from_env() };
     let server = Server::http(("127.0.0.1", port)).unwrap_or_else(|e| panic!("cannot bind 127.0.0.1:{port}: {e}"));
-    println!("content-calendar running at http://127.0.0.1:{port}  (MCP: http://127.0.0.1:{port}/mcp, db: {db_path})");
+    println!("content-calendar running at http://127.0.0.1:{port}  (MCP: http://127.0.0.1:{port}/mcp, db: {db_path}, guides: {})", app.guides.dir.display());
 
     // Single-threaded on purpose: one SQLite connection, no locking, and plenty fast for one person.
     for mut req in server.incoming_requests() {
@@ -31,7 +32,7 @@ fn main() {
         } else {
             let mut body = String::new();
             match req.as_reader().take(MAX_BODY).read_to_string(&mut body) {
-                Ok(_) => api::handle(&store, req.method().as_str(), req.url(), &body),
+                Ok(_) => api::handle(&app, req.method().as_str(), req.url(), &body),
                 Err(_) => api::Response::json(400, &serde_json::json!({ "error": "body must be UTF-8" })),
             }
         };
