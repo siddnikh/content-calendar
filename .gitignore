@@ -4,3 +4,6 @@ data/*.db-wal
 data/*.db-shm
 data/*.db-journal
 .DS_Store
+
+# local data, never published
+data/*.db
